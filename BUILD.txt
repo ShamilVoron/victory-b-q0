@@ -1,12 +1,13 @@
-victory-diag.exe is an extra layer build placed next to the original victory.exe.
-
-In Foxhound choose Layer build: Diagnostics. The release file victory.exe is the original one from the portable folder and is unchanged.
-
-Built 29 November 2026, diagnostics profile (release codegen plus the diagnostics feature), rustc 1.98.1, x86_64-pc-windows-msvc.
+victory-build.exe is an additional layer build in this folder.
+The original file victory-3d-rtx-pareto-residency.exe is unchanged.
+Start the added build with Play-Build.cmd. Play-VIctory.cmd still starts the original.
 
 SHA-256
 17F9DD152B16F1A35A157382D5D57CA5207C64DDDF6ADAFC8DFA82A4EB3FFD6F
 
-The PC this build was run on: Ryzen 7 5700X, RTX 5060 8 GB, RTX 3050 6 GB for auxiliary textures, 40 GB RAM, title and caches on SSD. Series S profile, 30 fps cap, DLSS off. Wide threads 6, land threads 4, helper priority above normal, bounded readback on, soft views set to copies.
+Built 29 November 2026, diagnostics profile, rustc 1.98.1, x86_64-pc-windows-msvc.
 
-No game files are in this folder.
+Run on: Ryzen 7 5700X, RTX 5060 8 GB, RTX 3050 6 GB for auxiliary textures, 40 GB RAM, SSD.
+Series S, 30 fps cap, DLSS off, wide threads 6, land threads 4.
+
+No game files are included. Set VICTORY_GAME_DIR to your own dump.

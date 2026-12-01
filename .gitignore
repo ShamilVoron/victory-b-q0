@@ -1,9 +1,5 @@
-local/
-cache/
-data/
 logs/
 *.log
-known-shaders.bin
-prepared-zlib.bin
 .env
 .env.*
+
