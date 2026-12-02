@@ -503,6 +503,17 @@ mod tests {
     }
 
     #[test]
+    fn serialized_compute_preserves_title_fallback() {
+        // A successful return from 0x218 suppresses the title's fallback.
+        // A translated FSPX shader is not sufficient proof of correct output.
+        type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        let mut out = 1usize as This;
+        let call: Deserialize = slot(device(), 0x218);
+        assert_eq!(call(device(), std::ptr::null(), &[0; 16], &mut out), E_NOTIMPL);
+        assert!(out.is_null());
+    }
+
+    #[test]
     fn newer_device_levels_are_the_same_device() {
         // ID3D12Device11, as the title asks for it.
         let (hr, device) = create_as(&LEVEL_IIDS[8]);
