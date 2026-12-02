@@ -14,16 +14,21 @@ What you need
 - Your own copy of the title (its folder with the .exe).
 - Windows 11, 64-bit (Windows 10's Direct3D 12 lacks Shader Model 6.6; the
   program says so and stops), a DirectX 12 graphics card with current drivers.
-- 32 GB of RAM (the tested run has 27 GB committed: keep the page file on), an
-  SSD for the title's files.
+- 32 GB of RAM and an SSD for the title's files. Keep the page file enabled.
 - 12 GB of video memory for the Series X profile at 1440p. Less: choose the
   Series S profile ("1080p class").
 - Only for DLSS: NVIDIA's Streamline SDK, downloaded by you from NVIDIA
   (github.com/NVIDIA-RTX/Streamline, a release .zip; its licence does not let
   it be shipped here).
 
-Tested on one PC only: RTX 4070 SUPER 12 GB, Ryzen 7 7800X3D, 32 GB RAM,
-Windows 11, 1440p, Series X profile, DLSS Quality.
+Hardware of the local stable B comparison: Ryzen 7 5700X, 40 GB RAM,
+RTX 5060 8 GB as the main adapter and RTX 3050 6 GB for eligible BC-texture
+detiling. The game files and DirectX cache are on C: (SATA SSD); the private
+VIctory cache, prepared zlib pack and logs are on G: (NVMe SSD). The route
+uses Series S, 30 FPS and DLSS off. This ZIP has not yet been tested on that
+route and does not contain its save or prepared pack. The launcher defaults
+are different: select Series S and DLSS off for a closer comparison. The
+GitHub README has the hardware and data-flow diagrams.
 
 Start
 -----
@@ -78,4 +83,4 @@ Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete
 Saves      %LOCALAPPDATA%\victory\data
 Controls   %LOCALAPPDATA%\foxhound\controls.txt
 
-Known problems are listed in the release notes and the repository's README.
+See B-DIAGNOSTICS.md and the repository's README for measurement limits.
