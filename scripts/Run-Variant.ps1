@@ -185,6 +185,13 @@ if ($CurrentStable) {
     $settings.VICTORY_OFF_LINE = '1'
     $settings.VICTORY_GUARD_BATCH = '1'
     $settings.VICTORY_ASK_FIRST = '0'
+    # The measured B-SOG pack is the default. -AllHot below is an explicit experiment.
+    $primaryPack = 'G:\Victory-SSD-prefetch-bench\prepared-zlib-ab28c440c31dd9ba-2e3ddc7c36d0f051.bin'
+    foreach ($path in @($primaryPack, ($primaryPack + '.idx'))) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing primary SSD pack: $path" }
+    }
+    $settings.VICTORY_DSTORAGE_PREPARED_ZLIB = $primaryPack
+    $settings.VICTORY_DSTORAGE_PREPARED_INDEX_CRC32 = '3727650418'
 }
 $settings.VICTORY_DSTORAGE_LOG = Join-Path $(if ($FreshSave) { $session } else { $run }) 'dstorage.tsv'
 if ($Variant -eq 'b-diagnostics') {
