@@ -3,7 +3,8 @@ Foxhound (pre-release)
 
 This ZIP contains the B diagnostics snapshot. Its performance has not yet
 been validated in the game. Read B-DIAGNOSTICS.md for the trace switches,
-fields and limitations. An older victory-b-q0 release is a different build.
+fields and limitations. Put the switches in Foxhound's "Further switches"
+field. An older victory-b-q0 release is a different build.
 
 A compatibility layer that runs one Xbox Series title on Windows.
 No game files are included, and none will be: bring your own copy.

@@ -18,15 +18,20 @@ powershell -File scripts/build-launcher.ps1 -Package -Diagnostics
 ```
 
 This produces `target/foxhound-b-diagnostics-windows-x64.zip` with the launcher,
-diagnostic runtime, licence, and this guide. Set the following environment
-variables for a diagnostic game run, in addition to the ordinary B settings:
+diagnostic runtime, licence, and this guide. In the Foxhound launcher's
+**Further switches** field, set these lines (the launcher adds `VICTORY_`):
 
 ```text
-VICTORY_DSTORAGE_LOG=<writable path on the test drive>\dstorage.tsv
-VICTORY_DSTORAGE_WAIT_LOG=1
-VICTORY_PRESENT_TIMING=1
-VICTORY_SLOW_SUBMIT_US=80000
+DSTORAGE_LOG=<writable path on the test drive>\dstorage.tsv
+DSTORAGE_WAIT_LOG=1
+PRESENT_TIMING=1
+SLOW_SUBMIT_US=80000
+LOG=warn,victory_gpu::host=info,victory_gpu::present_timing=info
 ```
+
+The launcher clears inherited `VICTORY_*` variables and passes its own switch
+set to the runtime. When starting `victory.exe` directly, set the equivalent
+full `VICTORY_*` environment variables instead.
 
 The ordinary launch method, save, cache, prepared pack and shader warm should
 be the same for the stable B control and this diagnostic build. Keep their
