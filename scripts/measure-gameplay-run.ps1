@@ -28,7 +28,10 @@ $gpu = [System.Collections.Generic.List[double]]::new()
 $readback = [System.Collections.Generic.List[double]]::new()
 $occluded = 0
 
-foreach ($line in [IO.File]::ReadLines($Log)) {
+$file = [IO.FileStream]::new($Log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+$reader = [IO.StreamReader]::new($file)
+try {
+while (($line = $reader.ReadLine()) -ne $null) {
     $clean = [regex]::Replace($line, '\x1b\[[0-9;]*m', '')
     if ($clean.Contains('DXGI_STATUS_OCCLUDED')) { $occluded++ }
     $h = $hostPattern.Match($clean)
@@ -72,6 +75,8 @@ foreach ($line in [IO.File]::ReadLines($Log)) {
     }
     $lastTime = $time
 }
+
+} finally { $reader.Dispose() }
 
 if ($null -eq $scene) { throw "No gameplay frame with at least $MinDraws draws was found." }
 if ($values.Count -eq 0) { throw 'No presented frames in the measurement window.' }
