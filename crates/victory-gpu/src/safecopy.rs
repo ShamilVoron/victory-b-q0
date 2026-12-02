@@ -14,40 +14,6 @@
 use std::sync::OnceLock;
 
 std::arch::global_asm!(
-    ".globl victory_echo_equal_page",
-    ".globl victory_echo_equal_at",
-    ".globl victory_echo_equal_after",
-    ".globl victory_echo_equal_failed",
-    // Windows x64: rcx is title memory, rdx the held bytes. Compare exactly
-    // 4 KiB; only this bounded leaf's memory accesses may return a probe miss.
-    "victory_echo_equal_page:",
-    "xor r8d, r8d",
-    "2:",
-    "victory_echo_equal_at:",
-    "vmovdqu ymm0, [rcx + r8]",
-    "vmovdqu ymm1, [rcx + r8 + 32]",
-    "vmovdqu ymm2, [rcx + r8 + 64]",
-    "vmovdqu ymm3, [rcx + r8 + 96]",
-    "victory_echo_equal_after:",
-    "vpxor ymm0, ymm0, [rdx + r8]",
-    "vpxor ymm1, ymm1, [rdx + r8 + 32]",
-    "vpxor ymm2, ymm2, [rdx + r8 + 64]",
-    "vpxor ymm3, ymm3, [rdx + r8 + 96]",
-    "vpor ymm0, ymm0, ymm1",
-    "vpor ymm2, ymm2, ymm3",
-    "vpor ymm0, ymm0, ymm2",
-    "vptest ymm0, ymm0",
-    "jnz victory_echo_equal_failed",
-    "add r8d, 128",
-    "cmp r8d, 4096",
-    "jb 2b",
-    "mov eax, 1",
-    "vzeroupper",
-    "ret",
-    "victory_echo_equal_failed:",
-    "xor eax, eax",
-    "vzeroupper",
-    "ret",
     ".globl victory_safe_copy",
     ".globl victory_safe_copy_at",
     ".globl victory_safe_copy_after",
@@ -208,10 +174,6 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_echo_equal_page(title: *const u8, held: *const u8) -> u32;
-    fn victory_echo_equal_at();
-    fn victory_echo_equal_after();
-    fn victory_echo_equal_failed();
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
@@ -437,20 +399,6 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
-}
-
-/// # Safety
-/// The CPU supports AVX2, the fault handler is installed, and `held` points
-/// to 4096 readable bytes owned by this refresh. Title bytes may be absent.
-pub(crate) unsafe fn echo_equal_page(title: *const u8, held: *const u8) -> bool {
-    unsafe { victory_echo_equal_page(title, held) != 0 }
-}
-
-/// Give up before attempting to materialize a title view: the probe holds a
-/// mapping read guard. The ordinary copy retries after the guard is dropped.
-pub(crate) fn echo_probe_exit(at: usize) -> Option<usize> {
-    let range = victory_echo_equal_at as *const () as usize..victory_echo_equal_after as *const () as usize;
-    range.contains(&at).then_some(victory_echo_equal_failed as *const () as usize)
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if

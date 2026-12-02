@@ -195,6 +195,10 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    #[cfg(feature = "diagnostics")]
+    if kind & MEM_COMMIT != 0 {
+        trace_large_route("XMemVirtualAlloc", size, flags, at, false);
+    }
     at
 }
 
@@ -274,6 +278,8 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+mod private_write_watch;
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -310,14 +316,51 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    match hooks()[0] {
+    let _write_watch_scope = private_write_watch::enter(size, attributes);
+    let hook = hooks()[0];
+    let address = match hook {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
+    };
+    #[cfg(feature = "diagnostics")]
+    trace_large_route("XMemAlloc", size, attributes, address, hook != 0);
+    address
+}
+
+#[cfg(feature = "diagnostics")]
+fn trace_large_route(route: &'static str, size: usize, attributes: u64, address: *mut c_void, hook: bool) {
+    if size < 16 << 20 || address.is_null() {
+        return;
     }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PRIVATE_SOURCE_TRACE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let (write_watch_status, dirty_sample_pages, granularity) = probe_write_watch(address, size);
+    tracing::info!(target: "victory_hle::private_route", route, size, hook,
+        address = format_args!("{:#x}", address as usize),
+        attributes = format_args!("{attributes:#x}"),
+        write_watch_status, dirty_sample_pages, granularity, "large allocation route");
+}
+
+/// Detect whether the actual allocation supports native write tracking without
+/// resetting the game's write journal. An unaligned 64 KiB span can touch 17 pages.
+#[cfg(feature = "diagnostics")]
+fn probe_write_watch(address: *mut c_void, size: usize) -> (u32, Option<usize>, u32) {
+    let mut pages = [std::ptr::null_mut(); 17];
+    let mut count = pages.len();
+    let mut granularity = 0;
+    // SAFETY: the caller just received this allocation and the array holds count addresses.
+    let status = unsafe {
+        windows_sys::Win32::System::Memory::GetWriteWatch(
+            0, address, size.min(64 << 10), pages.as_mut_ptr(), &mut count, &mut granularity,
+        )
+    };
+    (status, (status == 0).then_some(count), granularity)
 }
 
 /// See [`XMemAlloc`].
@@ -335,13 +378,16 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let address = XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+        #[cfg(feature = "diagnostics")]
+        trace_large_route("XMemAllocDefault/virtual", size, attributes, address, false);
+        return address;
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -350,26 +396,46 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
+    let watched = private_write_watch::try_allocate(size, attributes, layout);
     // SAFETY: the layout has a non-zero size.
-    let block = unsafe { alloc(layout) };
+    let block = watched.unwrap_or_else(|| unsafe { alloc(layout) });
     if block.is_null() {
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    if watched.is_some() {
+        victory_gpu::title_memory_allocated(block as usize, layout.size());
+    }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let address = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
         user.cast()
-    }
+    };
+    #[cfg(feature = "diagnostics")]
+    trace_large_route(
+        if watched.is_some() { "XMemAllocDefault/write-watch" } else { "XMemAllocDefault/heap" },
+        size, attributes, address, false,
+    );
+    address
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
+        return;
+    }
+    if let Some(block) = private_write_watch::take(address) {
+        victory_gpu::title_memory_freed(block.base, block.bytes);
+        // SAFETY: the registry only holds complete reservations made by this allocator.
+        if unsafe { VirtualFree(block.base as *mut c_void, 0, MEM_RELEASE) } == 0 {
+            let error = std::io::Error::last_os_error();
+            private_write_watch::remember(address as usize, block);
+            tracing::warn!(%error, "XMemFreeDefault: write-watch reservation release failed");
+        }
         return;
     }
     // SAFETY: the address came from `XMemAlloc` with these attributes: a

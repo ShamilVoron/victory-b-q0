@@ -48,6 +48,11 @@
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
+//!
+//! Held upgrades can be capped per frame (`VICTORY_LEVELS_UPGRADE_MB`): new
+//! tiles for title-held levels take at most that many megabytes a frame,
+//! smallest levels first. Without a cap, a pier/sea stream can map full
+//! chains in one frame and drop to a few FPS. Card writes ignore the cap.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -118,6 +123,38 @@ fn parse_floor(value: Option<&str>) -> u64 {
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
+}
+
+/// Cap on new tile bytes given to held levels in one frame
+/// (`VICTORY_LEVELS_UPGRADE_MB`). Unset or `0`: unlimited (old behaviour).
+/// Card-driven writes ignore the cap. Small levels are preferred so a
+/// storm of full chains (pier / sea) cannot eat the card in one frame.
+fn upgrade_cap_bytes() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_LEVELS_UPGRADE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)?;
+        let bytes = mb.saturating_mul(1 << 20);
+        tracing::info!(
+            mb,
+            "held texture levels take at most {mb} MB of new tiles a frame (VICTORY_LEVELS_UPGRADE_MB)"
+        );
+        Some(bytes)
+    })
+}
+
+/// Bytes of held-level tiles already given this frame under [`upgrade_cap_bytes`].
+static UPGRADE_SPENT: AtomicU64 = AtomicU64::new(0);
+static UPGRADE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn upgrade_left(cap: u64) -> u64 {
+    let frame = crate::frame::current();
+    if UPGRADE_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        UPGRADE_SPENT.store(0, Ordering::Relaxed);
+    }
+    cap.saturating_sub(UPGRADE_SPENT.load(Ordering::Relaxed))
 }
 
 /// The bytes of the tiles given to textures now: the card's memory they
@@ -378,7 +415,16 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        // Held upgrades may be capped per frame (`VICTORY_LEVELS_UPGRADE_MB`).
+        let changed = self.give_locked(
+            &mut given,
+            queue,
+            device,
+            texture,
+            named,
+            if room { named } else { card },
+            true,
+        );
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -415,6 +461,7 @@ impl Tiled {
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
             levels,
+            false,
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
@@ -504,7 +551,7 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, named, may, true)
     }
 
     fn give_locked(
@@ -515,6 +562,7 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        budgeted: bool,
     ) -> bool {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
@@ -529,10 +577,26 @@ impl Tiled {
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
         }
+        // Small levels first under a frame cap: fill low mips before a
+        // pile of level-0 chains burns the card in one frame.
+        let cap = if budgeted { upgrade_cap_bytes() } else { None };
+        if cap.is_some() {
+            wanted.sort_by_key(|&(_, tiles, _)| tiles);
+        }
         for (subresource, tiles, level) in wanted {
+            let cost = u64::from(tiles) * TILE;
+            if let Some(cap) = cap {
+                let left = upgrade_left(cap);
+                if cost > left {
+                    continue;
+                }
+            }
             let Some((heap, index, runs)) = take(device, tiles) else {
                 continue;
             };
+            if cap.is_some() {
+                UPGRADE_SPENT.fetch_add(cost, Ordering::Relaxed);
+            }
             let at = D3D12_TILED_RESOURCE_COORDINATE {
                 X: 0,
                 Y: 0,

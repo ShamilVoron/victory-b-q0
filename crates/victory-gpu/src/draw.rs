@@ -1783,6 +1783,18 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// A pipeline left out on purpose (ray resolve without a BVH, `VICTORY_LEAVE_OUT`)
+    /// is not bound and does not refresh the buffers it would have sampled.
+    fn skip_left_out(&mut self) -> bool {
+        if !crate::pipeline::counted_left_out(self.pipeline as This) {
+            return false;
+        }
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_drop(self.pipeline as This);
+        true
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
@@ -3724,6 +3736,9 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        if self.skip_left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4368,6 +4383,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if self.skip_left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -4849,6 +4867,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.skip_left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -5043,6 +5064,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.skip_left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {

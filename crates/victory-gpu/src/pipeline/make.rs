@@ -241,6 +241,9 @@ fn screens_first() -> bool {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
+pub(crate) static WAIT_US: AtomicU64 = AtomicU64::new(0);
+
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
@@ -248,6 +251,16 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
+}
+
+/// A draw or dispatch of a pipeline left out on purpose, counted and not made.
+pub(crate) fn counted_left_out(p: &Pending) -> bool {
+    if p.left_out.is_some() {
+        LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
 }
 
 /// Pipelines queued and not made yet (for the frame line).
@@ -351,6 +364,8 @@ fn wait(p: &Pending, frame: u64) {
     drop(held);
     let elapsed = started.elapsed();
     let waited = elapsed.min(left);
+    #[cfg(feature = "diagnostics")]
+    WAIT_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     // Timestamp the wait itself. The frame budget lock and the logger may delay the report.
     let slow_wait = present_before.filter(|_| elapsed >= Duration::from_millis(25)).map(|before| {
         let ended = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();

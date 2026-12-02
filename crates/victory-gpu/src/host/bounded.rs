@@ -238,6 +238,7 @@ pub(super) struct Transport {
     down: Mapped,
     sealed: Option<(ID3D12Resource, usize)>,
     directory: Directory,
+    adaptive: layout::Adaptive,
 }
 impl Transport {
     pub(super) fn new(d: &ID3D12Device) -> Result<Option<Self>> {
@@ -286,6 +287,7 @@ impl Transport {
                 down: Mapped::new(d, PACKET_SIZE + 4, D3D12_HEAP_TYPE_READBACK)?,
                 sealed: None,
                 directory: Directory::default(),
+                adaptive: layout::Adaptive::default(),
             };
             tracing::info!(target:"victory_gpu::bounded_readback",adapter=%name.trim_end_matches('\0'),slots=SLOTS,
                 "bounded readback ready on renderer's adapter");
@@ -323,6 +325,12 @@ impl Transport {
         if !spans.iter().any(|&(_, size, lo, hi)| {
             size != 21_045_760 && lo.is_multiple_of(PIECE) && hi.checked_sub(lo) == Some(PIECE)
         }) {
+            return Ok(None);
+        }
+        if !self.adaptive.attempt() {
+            // Stock copies the complete requested generation. Dropping both
+            // references makes the next attempt cold, never a stale delta.
+            self.directory.invalidate();
             return Ok(None);
         }
         let Some((offsets, required)) = layout::captured_layout(&spans) else {
@@ -457,6 +465,11 @@ impl Transport {
                 }
             }
             let eligible = (warm * PIECE) as u64;
+            if self.adaptive.observe(count, cap) {
+                self.directory.invalidate();
+                tracing::debug!(target:"victory_gpu::bounded_readback", changed=count, capacity=cap,
+                    "dense readback: using full relay copies until next probe");
+            }
             Ok(Some(Stats {
                 logical: total,
                 raw: total - eligible,
@@ -608,6 +621,11 @@ mod tests {
             check(output.address, &bytes);
             // The next generation really did overwrite the title, including its raw tail.
             let next = vec![0x77; SIZE];
+            for _ in 0..8 {
+                // The host uses the ordinary full relay path for these calls.
+                assert!(t.fetch(&q, &pieces, &output.resource, output.address,
+                    total as u64, &mut || calls += 1)?.is_none());
+            }
             let same = t
                 .fetch(
                     &q,
@@ -618,7 +636,7 @@ mod tests {
                     &mut || calls += 1,
                 )?
                 .unwrap();
-            assert_eq!(same.changed, 4096);
+            assert_eq!((same.cold, same.changed), (2 * PIECE as u64, 0));
             check(output.address, &next);
             let quiet = t
                 .fetch(

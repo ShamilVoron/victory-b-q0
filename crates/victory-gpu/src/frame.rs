@@ -49,7 +49,11 @@ fn asked() -> Option<Duration> {
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
 /// number → `None`.
 fn parse_ms(spec: &str) -> Option<Duration> {
-    let ms = spec.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))?;
+    let ms = spec
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && (0.0..=1000.0).contains(ms))?;
     Some(Duration::from_nanos((ms * 1e6).round() as u64))
 }
 
@@ -76,11 +80,23 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 fn interval_override() -> Option<Duration> {
     static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
-        let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
-        let interval = (1_000..=1_000_000).contains(&us).then(|| Duration::from_micros(us));
+        let us = std::env::var("VICTORY_FRAME_INTERVAL_US")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        let interval = (1_000..=1_000_000)
+            .contains(&us)
+            .then(|| Duration::from_micros(us));
         match interval {
-            Some(interval) => tracing::info!(?interval, "VICTORY_FRAME_INTERVAL_US: frame interval overridden"),
-            None => tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"),
+            Some(interval) => tracing::info!(
+                ?interval,
+                "VICTORY_FRAME_INTERVAL_US: frame interval overridden"
+            ),
+            None => tracing::warn!(
+                us,
+                "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"
+            ),
         }
         interval
     })
@@ -130,7 +146,7 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
-pub(crate) fn current() -> u64 {
+pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
@@ -293,7 +309,12 @@ mod pace {
         });
         if let Some(last) = s.last.replace(now) {
             let ms = (now - last).as_secs_f64() * 1e3;
-            let band = BANDS.iter().position(|&edge| ms < edge).unwrap_or(BANDS.len());
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::host::vram_trace::frame(ms);
+            let band = BANDS
+                .iter()
+                .position(|&edge| ms < edge)
+                .unwrap_or(BANDS.len());
             s.bands[band] += 1;
             s.sum_ms += ms;
             s.max_ms = s.max_ms.max(ms);

@@ -452,6 +452,12 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
+/// True when the bound pipeline is left out on purpose (ray resolve without
+/// a BVH, `VICTORY_LEAVE_OUT`). The draw is not bound or refreshed.
+pub(crate) fn counted_left_out(this: This) -> bool {
+    !this.is_null() && make::counted_left_out(&pipeline(this).host)
+}
+
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
@@ -471,6 +477,11 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waited_us() -> u64 {
+    make::WAIT_US.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the frame about to be shown is not, and the picture on the screen

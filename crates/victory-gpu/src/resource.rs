@@ -3065,6 +3065,25 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        #[cfg(feature = "diagnostics")]
+        if desc.width >= 16 << 20 {
+            static SOURCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *SOURCE.get_or_init(|| std::env::var_os("VICTORY_PRIVATE_SOURCE_TRACE").is_some_and(|v| v == "1")) {
+                let (source, allocation, capacity) = match &resource.backing {
+                    Backing::Placed { heap, .. } => {
+                        // SAFETY: the resource holds this heap until release.
+                        let mem = unsafe { &(*heap.cast::<Heap>()).memory };
+                        ("placed in host-owned title heap", mem.address(), mem.layout.size())
+                    }
+                    Backing::Committed(m) if m.attributes.is_none() => ("committed in host allocator", m.address(), m.layout.size()),
+                    Backing::Committed(m) => ("committed via title allocator", m.address(), m.layout.size()),
+                    Backing::Address(_) => ("address supplied by title", 0, 0),
+                };
+                tracing::info!(target: "victory_gpu::private_source", source,
+                    start = format_args!("{:#x}", resource.data() as usize), bytes = desc.width,
+                    allocation = format_args!("{allocation:#x}"), capacity, "large title buffer created");
+            }
+        }
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)

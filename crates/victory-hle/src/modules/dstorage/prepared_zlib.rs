@@ -255,5 +255,3 @@ mod tests {
         std::fs::remove_file(name).unwrap();
     }
 }
-
-

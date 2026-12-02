@@ -3017,15 +3017,6 @@ pub(crate) fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     }
 }
 
-/// True only when direct bytes are authoritative. Legacy lazy-only hooks
-/// expose no range query, so all such reads use the stock reader.
-pub(crate) fn native_echo_range(at: usize, len: usize) -> bool {
-    match soft() {
-        Some(views) => (views.runs)(at, len).is_empty(),
-        None => LAZY_VIEWS.get().is_none(),
-    }
-}
-
 /// Whether a view in the runtime's books alone shows all of `block`.
 fn soft_block(block: usize) -> bool {
     soft_runs(block * BLOCK, BLOCK) == [(block * BLOCK, BLOCK)]
@@ -3080,9 +3071,6 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
-        if let Some(exit) = crate::safecopy::echo_probe_exit(r.ExceptionAddress as usize) {
-            return fail(exit);
-        }
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS

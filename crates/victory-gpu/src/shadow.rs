@@ -24,9 +24,6 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-#[path = "landing_echo.rs"]
-pub(crate) mod landing_echo;
-
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -1762,6 +1759,37 @@ fn wide(jobs: Vec<Job>) {
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Drops ranges a refresh already knows would copy nothing. Ranges of one
+/// copy are judged together, under that copy's locks once. Returns how many
+/// were dropped. What remains still has bytes to copy, or would have to ask.
+pub(crate) fn retain_stale(spans: &mut Vec<(std::sync::Arc<Shadow>, usize, usize)>) -> usize {
+    let all = spans.len();
+    if all == 0 {
+        return 0;
+    }
+    spans.sort_unstable_by_key(|(shadow, from, _)| (std::sync::Arc::as_ptr(shadow) as usize, *from));
+    let mut keep = Vec::with_capacity(all);
+    let mut i = 0;
+    while i < spans.len() {
+        let ptr = std::sync::Arc::as_ptr(&spans[i].0) as usize;
+        let mut j = i + 1;
+        while j < spans.len() && std::sync::Arc::as_ptr(&spans[j].0) as usize == ptr {
+            j += 1;
+        }
+        let shadow = spans[i].0.clone();
+        let lens: Vec<(usize, usize)> = spans[i..j].iter().map(|(_, from, to)| (*from, *to - *from)).collect();
+        let stale = shadow.stale_mask(&lens);
+        for (k, dirty) in stale.into_iter().enumerate() {
+            if dirty {
+                keep.push(spans[i + k].clone());
+            }
+        }
+        i = j;
+    }
+    *spans = keep;
+    all - spans.len()
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -3530,6 +3558,8 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        #[cfg(feature = "diagnostics")]
+        crate::host::readback_trace::declared(self, address, len, list.pipeline_names());
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -4248,30 +4278,51 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        !self.stale_one(address, len)
+    }
+
+    /// Whether [`Shadow::update`] of `[address, address + len)` still has
+    /// bytes to copy (`true`), or already knows it would copy nothing.
+    fn stale_one(&self, address: usize, len: usize) -> bool {
+        self.stale_mask(&[(address, len)])[0]
+    }
+
+    /// [`Shadow::stale_one`] for many ranges of this copy, under one take of
+    /// its locks. A frame refreshes thousands of ranges of a few copies;
+    /// locking once per range on the pool serialised them.
+    fn stale_mask(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
         if self.place.is_some() {
-            return true;
+            return vec![false; ranges.len()];
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
-            return true;
-        }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
-        }
-        // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
-            return false;
-        }
+        let watched = self.watched.load(Ordering::Relaxed);
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
-        #[cfg(feature = "diagnostics")]
-        if same {
-            use crate::copystat::{C, add};
-            add(C::Checked, (to - from) as u64);
-            add(C::Unchanged, (to - from) as u64);
-        }
-        same
+        let ranged = *self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        ranges
+            .iter()
+            .map(|&(address, len)| {
+                let (from, to) = (address.max(start), (address + len).min(end));
+                if from >= to {
+                    return false;
+                }
+                if !matches!(watched, 1 | GUARDED) {
+                    return true;
+                }
+                if pending.iter().any(|&(a, e)| a < to && e > from) {
+                    return true;
+                }
+                let held = ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0);
+                let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, held);
+                #[cfg(feature = "diagnostics")]
+                if same {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                !same
+            })
+            .collect()
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
@@ -4514,57 +4565,36 @@ impl Shadow {
                 at = next;
             }
         }
-        let probe = landing_echo::enabled();
-        let mut stats = landing_echo::Stats::default();
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
                     continue;
                 }
-                let equal = if probe {
-                    // SAFETY: each refresh owns the held range it compares.
-                    unsafe { stats.compare(from, to, self.data.add(from - start)) }
-                } else {
-                    0
-                };
-                if equal != 0 {
-                    ECHO[0].fetch_add(u64::from(equal.count_ones()) * KERNEL_PAGE as u64, Ordering::Relaxed);
+                title.resize(to - from, 0);
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                let mut at = from;
+                while at < to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                    let title = &title[at - from..next - from];
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there: no shader's range
+                    // holds it, and the parts of a refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                    if title == held {
+                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    } else {
+                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        held.copy_from_slice(title);
+                        self.changed(at - start, next - start);
+                        self.card_changed(at - start, next - start);
+                    }
+                    at = next;
                 }
-                landing_echo::unmatched(from, to, equal, |from, to| self.take_landed_fallback(from, to, title));
             }
         });
-        if probe {
-            stats.publish();
-        }
         to - from
-    }
-
-    /// The ordinary comparison sees title aliases, zeros for holes, and
-    /// marks exactly the original 4 KiB pieces when any byte differs.
-    fn take_landed_fallback(&self, from: usize, to: usize, title: &mut Vec<u8>) {
-        let start = self.start as usize;
-        title.resize(to - from, 0);
-        // (Pages that are not there read as zeros.)
-        crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-        let mut at = from;
-        while at < to {
-            let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-            let title = &title[at - from..next - from];
-            // SAFETY: inside the mapping of the copy's CPU side, which
-            // nothing else reads or writes there: no shader's range
-            // holds it, and the parts of a refresh lie apart.
-            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-            if title == held {
-                ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-            } else {
-                ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                held.copy_from_slice(title);
-                self.changed(at - start, next - start);
-                self.card_changed(at - start, next - start);
-            }
-            at = next;
-        }
     }
 
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
@@ -4967,7 +4997,7 @@ impl Shadow {
 /// For tests: copies with no host buffer behind them.
 #[cfg(test)]
 impl Shadow {
-    /// Real device buffer for the relay transport test. This test reads only its D3D resource, id and span.
+    /// A real device buffer for the bounded relay test.
     pub(crate) fn bounded_test(buffer: ID3D12Resource, start: u64, len: u64) -> Arc<Self> {
         Arc::new(Self::new(buffer, std::ptr::null_mut(), 0, start, len))
     }

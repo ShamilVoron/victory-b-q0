@@ -335,6 +335,15 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// Advisory count, sampled without waiting for the pool's other users.
+#[cfg(windows)]
+pub(crate) fn idle_ready_count() -> Option<usize> {
+    if !pools() {
+        return None;
+    }
+    IDLE.try_lock().ok().map(|pool| pool.0.len())
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and

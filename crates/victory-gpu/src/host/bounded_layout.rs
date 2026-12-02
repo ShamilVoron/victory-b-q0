@@ -21,7 +21,45 @@ pub(super) struct Part {
     pub slot: usize,
     pub warm: bool,
 }
+
+/// Bounds the cost of repeated dense generations. A skipped fetch uses the
+/// ordinary full readback; its old image must be forgotten before probing again.
+#[derive(Default)]
+pub(super) struct Adaptive {
+    skip: u32,
+    backoff: u32,
+    sparse: u32,
+}
+impl Adaptive {
+    pub(super) fn attempt(&mut self) -> bool {
+        if self.skip == 0 { return true; }
+        self.skip -= 1;
+        false
+    }
+    /// Called only after a successful, fenced generation and CPU restoration.
+    /// Returns true when the reference directory must be invalidated.
+    pub(super) fn observe(&mut self, changed: usize, capacity: usize) -> bool {
+        // The payload is fixed-size even when only a few records changed. A
+        // near-full packet has little upside and risks an overflow retry.
+        if capacity > 0 && changed.saturating_mul(100) >= capacity.saturating_mul(85) {
+            self.backoff = if self.backoff == 0 { 8 } else { (self.backoff * 2).min(128) };
+            self.skip = self.backoff;
+            self.sparse = 0;
+            true
+        } else {
+            self.sparse += 1;
+            if self.sparse >= 8 { self.backoff = 0; }
+            false
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn skipped(&self) -> u32 { self.skip }
+}
 impl Directory {
+    /// Retain the allocations but forget every reference generation.
+    pub(super) fn invalidate(&mut self) {
+        self.keys.clear();
+    }
     // Each slot is unique within this dispatch. Reserve all hits before replacing any old keys.
     pub(super) fn select(&mut self, spans: &[(u64, u64, usize, usize)]) -> Vec<Part> {
         let mut unique = HashSet::new();
@@ -124,6 +162,30 @@ mod tests {
     use super::*;
     fn span(id: u64) -> (u64, u64, usize, usize) {
         (id, 2 * PIECE as u64, 0, PIECE)
+    }
+    #[test]
+    fn adaptive_dense_backoff_and_sparse_recovery() {
+        let mut a = Adaptive::default();
+        assert!(a.attempt());
+        assert!(a.observe(86, 100));
+        assert_eq!(a.skipped(), 8);
+        for _ in 0..8 { assert!(!a.attempt()); }
+        assert!(a.attempt());
+        assert!(a.observe(100, 100));
+        assert_eq!(a.skipped(), 16);
+        for _ in 0..16 { assert!(!a.attempt()); }
+        assert!(a.attempt());
+        for _ in 0..8 { assert!(!a.observe(20, 100)); }
+        assert!(a.observe(90, 100));
+        assert_eq!(a.skipped(), 8);
+    }
+    #[test]
+    fn bypass_invalidates_references_even_when_keys_recur() {
+        let mut d = Directory::default();
+        assert!(!d.select(&[span(7)])[0].warm);
+        assert!(d.select(&[span(7)])[0].warm);
+        d.invalidate();
+        assert!(!d.select(&[span(7)])[0].warm);
     }
     #[test]
     fn whole_pieces_have_distinct_pinned_generations() {

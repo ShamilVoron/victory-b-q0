@@ -920,6 +920,37 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Containers a frame was asked to bring in because their pages have bytes:
+/// the last frame's count, the fewest such frame, the most.
+static FRAME_CONTAINERS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(u64::MAX),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// `n` placed-texture slots had bytes and were made due for this frame.
+fn note_frame_containers(n: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    FRAME_CONTAINERS[0].store(n, Relaxed);
+    if n == 0 {
+        return;
+    }
+    FRAME_CONTAINERS[1].fetch_min(n, Relaxed);
+    FRAME_CONTAINERS[2].fetch_max(n, Relaxed);
+}
+
+/// The last frame's containers, and the least and most any frame has asked
+/// for ([`note_frame_containers`]). The least stays `u64::MAX` until a frame
+/// has asked.
+pub(crate) fn frame_containers() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        FRAME_CONTAINERS[0].load(Relaxed),
+        FRAME_CONTAINERS[1].load(Relaxed),
+        FRAME_CONTAINERS[2].load(Relaxed),
+    )
+}
+
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
@@ -1228,14 +1259,15 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
-    ///   turns: slot order served the low slots of a backlog of
-    ///   25,000-40,000 while the textures of the shot on screen waited
-    ///   (run 52: 98% of the drawn pixels had no colour texture in the
-    ///   first 3D frames).
+    /// - first the containers that have bytes (uploaded in part, or whole
+    ///   and waiting for another look): this frame draws with those;
+    /// - then the new writes, the newest and the oldest in turns: slot
+    ///   order served the low slots of a backlog of 25,000-40,000 while
+    ///   the textures of the shot on screen waited (run 52: 98% of the
+    ///   drawn pixels had no colour texture in the first 3D frames);
+    /// - then a few whose pages were not there. They are not this frame's
+    ///   containers. A page that arrives is a range with bytes and comes
+    ///   back through [`HostHeap::texture_slots_remapped`] as a new write.
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let (due, _) = self.due_and_census(frame);
@@ -1266,10 +1298,13 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
-                if w.looks > 0 || w.mapped > 0 {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
+                if w.mapped > 0 || again {
+                    // Bytes are there, or the whole upload waits for a look.
                     due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                } else if w.looks > 0 {
+                    // Looked at, and nothing of it was mapped. Not a
+                    // container of this frame.
+                    due.empty.push((w.written, index, w.write));
                 } else {
                     due.fresh.push((w.written, index, w.write));
                 }
@@ -1307,6 +1342,8 @@ pub(crate) enum Told {
 struct Due {
     again: Vec<(u64, u32, u64, Option<Checked>)>,
     fresh: Vec<(u64, u32, u64)>,
+    /// Due, looked at before, and no mapped bytes then.
+    empty: Vec<(u64, u32, u64)>,
 }
 
 impl Due {
@@ -1319,23 +1356,35 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { mut again, mut fresh } = self;
+        let Due { mut again, mut fresh, mut empty } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        empty.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        order.truncate(max);
+        known.truncate(max);
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
+            known.push(None);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+                known.push(None);
             }
         }
-        order.truncate(max);
-        known.resize(order.len(), None);
+        // Empty slots after the containers that have bytes. A few, so a
+        // page that arrived without a fresh write is still noticed, and
+        // the rest of the pass stays on this frame's containers.
+        const EMPTY_CAP: usize = 48;
+        let room = max.saturating_sub(order.len()).min(EMPTY_CAP);
+        for (_, index, write) in empty.into_iter().take(room) {
+            order.push((index, write));
+            known.push(None);
+        }
         (order, known)
     }
 }
@@ -2469,6 +2518,16 @@ impl HostHeap {
             return 0;
         }
         join(&mut ranges);
+        // This frame's containers are the ranges that still have bytes. An
+        // unmap has none: waking that slot only to find it empty filled the
+        // pass, and the containers the frame draws with waited behind it.
+        ranges.retain(|&(start, end)| {
+            end > start && crate::texture::mapped_bytes(start as *const u8, (end - start) as usize) > 0
+        });
+        if ranges.is_empty() {
+            note_frame_containers(0);
+            return 0;
+        }
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
@@ -2481,6 +2540,7 @@ impl HostHeap {
             textures.changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
+        note_frame_containers(slots.len() as u64);
         slots.len()
     }
 
@@ -6470,8 +6530,18 @@ mod tests {
             return; // no host GPU
         };
         let slots = |at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
-        // 64x64 BC7, one mip, at an address no test and no title uses.
-        let at = 0x7fee_0000_0000u64;
+        // 64x64 BC7, one mip, in memory this test commits: a range with no
+        // pages is not a container of the frame.
+        let page = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                0x10000,
+                windows_sys::Win32::System::Memory::MEM_COMMIT | windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        };
+        assert!(!page.is_null());
+        let at = page as u64;
         let view = |address: u64, width: u32| {
             let mut desc = [0u32; 16];
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -6483,6 +6553,10 @@ mod tests {
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
         assert_eq!(slots(u64::MAX), []);
+        // No pages there: not a container of this frame.
+        remapped(0x7fee_0000_0000, 0x1000);
+        assert_eq!(heap.texture_slots_remapped(49), 0);
+        assert_eq!(slots(50), []);
         // Memory elsewhere: nothing. Under the texture: due from the next frame.
         remapped((at + 2 * len) as usize, 0x1000);
         remapped(at as usize, 0x1000);
@@ -6492,6 +6566,13 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                page,
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
+        }
     }
 
     /// A write of no placed texture view forgets the slot in the spans

@@ -174,9 +174,12 @@ extern "system" fn create_status_array(
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let first_poll = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let first_frame = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let pending_polls = (0..capacity).map(|_| AtomicU64::new(0)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray { entries, written, first_poll, first_frame, pending_polls },
     );
     put(out, array)
 }
@@ -479,6 +482,9 @@ struct StatusArray {
     /// For the log: when each entry was written ([`stream_log::now`]); 0
     /// once the title has seen it.
     written: Box<[AtomicU64]>,
+    first_poll: Box<[AtomicU64]>,
+    first_frame: Box<[AtomicU64]>,
+    pending_polls: Box<[AtomicU64]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -497,11 +503,42 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    if stream_log::wait_on() {
+        // SAFETY: the title holds the array throughout this call.
+        let state = &unsafe { &*this }.state;
+        if let (Some(first), Some(frame), Some(polls)) = (
+            state.first_poll.get(index as usize),
+            state.first_frame.get(index as usize),
+            state.pending_polls.get(index as usize),
+        ) {
+            if done {
+                let count = polls.swap(0, Ordering::Relaxed);
+                let began = first.swap(0, Ordering::AcqRel);
+                let began_frame = frame.swap(0, Ordering::Relaxed);
+                if count > 0 && began > 0 {
+                    let seen = stream_log::now();
+                    stream_log::line(format_args!(
+                        "W\t{:x}\t{index}\t{began}\t{seen}\t{}\t{count}\t{began_frame}\t{}",
+                        this as usize, seen.saturating_sub(began), victory_gpu::frame::current()
+                    ));
+                }
+            } else {
+                let began = stream_log::now();
+                if first.compare_exchange(0, began, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    frame.store(victory_gpu::frame::current(), Ordering::Relaxed);
+                }
+                polls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            stream_log::line(format_args!(
+                "P\t{:x}\t{at}\t{}\t{index}\t{}",
+                this as usize, stream_log::now(), victory_gpu::frame::current()
+            ));
         }
     }
     done
@@ -599,6 +636,16 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+}
+
+/// Codec work writes into the output, so destination_us excludes decode_us.
+#[derive(Default)]
+struct RequestTiming {
+    read_us: u64,
+    decode_us: u64,
+    destination_us: u64,
+    prepared_us: u64,
+    prepared_hit: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -761,6 +808,11 @@ pub(crate) mod stream_log {
         log().is_some()
     }
 
+    pub(crate) fn wait_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| on() && std::env::var_os("VICTORY_DSTORAGE_WAIT_LOG").is_some_and(|v| v == "1"))
+    }
+
     /// Milliseconds since the Unix epoch.
     pub(super) fn now() -> u64 {
         std::time::SystemTime::now()
@@ -774,7 +826,7 @@ pub(crate) mod stream_log {
         }
     }
 
-    pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
+    pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>, timing: &RequestTiming) {
         if !on() {
             return;
         }
@@ -782,7 +834,7 @@ pub(crate) mod stream_log {
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -793,7 +845,15 @@ pub(crate) mod stream_log {
             ago(job.note.enqueued),
             ago(job.note.submitted),
             ago(Some(started)),
-            result.err().unwrap_or(0)
+            result.err().unwrap_or(0),
+            job.note.enqueued_frame,
+            job.note.submitted_frame,
+            victory_gpu::frame::current(),
+            timing.read_us,
+            timing.decode_us,
+            timing.destination_us,
+            timing.prepared_us,
+            u8::from(timing.prepared_hit)
         ));
     }
 }
@@ -810,10 +870,11 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let mut timing = RequestTiming::default();
+        let result = execute_timed(&job.request, &mut timing);
         reading.end();
         walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
+        stream_log::request(&job, started, &result, &timing);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
@@ -980,7 +1041,11 @@ impl Lane {
                 .next();
             if stream_log::on() {
                 let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                stream_log::line(format_args!(
+                    "S\t{:x}\t{seq}\t{}\t{at}\t{}\t{}\t{}\t{}",
+                    status.array as usize, status.enqueued, status.lane, status.index,
+                    status.enqueued_frame, victory_gpu::frame::current()
+                ));
                 status.written().store(at, Ordering::Relaxed);
             }
             status
@@ -1090,8 +1155,10 @@ fn trace() -> u8 {
 #[derive(Clone, Copy, Default)]
 struct Note {
     enqueued: Option<std::time::Instant>,
+    enqueued_frame: u64,
     at_enqueue: u64,
     submitted: Option<std::time::Instant>,
+    submitted_frame: u64,
     at_submit: u64,
     /// Started before the title's submit.
     early: bool,
@@ -1100,10 +1167,15 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() => Note {
+                enqueued: Some(std::time::Instant::now()),
+                enqueued_frame: victory_gpu::frame::current(),
+                ..Note::default()
+            },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
+                enqueued_frame: victory_gpu::frame::current(),
                 at_enqueue: list_hash(request),
                 ..Note::default()
             },
@@ -1114,6 +1186,7 @@ impl Note {
         self.early = early;
         if trace() > 0 || stream_log::on() {
             self.submitted = Some(std::time::Instant::now());
+            self.submitted_frame = victory_gpu::frame::current();
         }
         if trace() > 0 {
             self.at_submit = list_hash(request);
@@ -1269,8 +1342,10 @@ impl Traced {
 struct Status {
     array: Array,
     index: u32,
+    lane: u64,
     /// For the log.
     enqueued: u64,
+    enqueued_frame: u64,
 }
 
 impl Drop for Status {
@@ -1309,10 +1384,18 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    let state = &unsafe { &*array }.state;
+    state.first_poll[index as usize].store(0, Ordering::Relaxed);
+    state.first_frame[index as usize].store(0, Ordering::Relaxed);
+    state.pending_polls[index as usize].store(0, Ordering::Relaxed);
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    // SAFETY: a live queue invoked this COM method.
+    let lane = unsafe { &*this }.state.id;
+    queue(this, Command::Status(Status {
+        array, index, lane, enqueued, enqueued_frame: victory_gpu::frame::current(),
+    }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -1341,6 +1424,8 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut blocked: Option<(std::time::Instant, u64, u64)> = None;
+    let mut wakeups = 0_u64;
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             return; // closed: dropped (a status releases its array)
@@ -1359,6 +1444,10 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        if blocked.is_none() && stream_log::wait_on() {
+            blocked = Some((std::time::Instant::now(), stream_log::now(), victory_gpu::frame::current()));
+        }
+        wakeups += 1;
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -1372,6 +1461,13 @@ fn queue(this: QueueRef, command: Command) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
     }
+    drop(lanes);
+    if let Some((started, at, frame)) = blocked {
+        stream_log::line(format_args!(
+            "Q\t{id}\t{at}\t{}\t{}\t{wakeups}\t{frame}\t{}",
+            stream_log::now(), started.elapsed().as_micros(), victory_gpu::frame::current()
+        ));
+    }
 }
 
 /// The title's submit, where its page lists become valid ([`half_submits`]):
@@ -1384,11 +1480,20 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let measured = stream_log::wait_on().then(|| (std::time::Instant::now(), stream_log::now(), victory_gpu::frame::current()));
     let mut lanes = scheduler.lock();
+    let lock_us = measured.as_ref().map_or(0, |(started, _, _)| started.elapsed().as_micros());
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
     scheduler.work.notify_all();
+    drop(lanes);
+    if let Some((started, at, frame)) = measured {
+        stream_log::line(format_args!(
+            "U\t{id}\t{at}\t{}\t{pending}\t{lock_us}\t{}\t{frame}\t{}",
+            stream_log::now(), started.elapsed().as_micros(), victory_gpu::frame::current()
+        ));
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1400,7 +1505,13 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+#[cfg(test)]
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    execute_timed(request, &mut RequestTiming::default())
+}
+
+fn execute_timed(request: &Request, timing: &mut RequestTiming) -> Result<(), HRESULT> {
+    let measured = stream_log::wait_on();
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1429,38 +1540,70 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
-    }
-    if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB
-        && let Some(decoded) = prepared_output(request, size)
-    {
+        let destination_started = measured.then(std::time::Instant::now);
         let result = into_destination(request, size, |out| {
-            out[..decoded.len()].copy_from_slice(&decoded);
-            Ok(decoded.len())
+            let read_started = measured.then(std::time::Instant::now);
+            let result = read_into(request, out).map(|()| size);
+            timing.read_us += read_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+            result
         });
-        if result.is_ok() {
-            prepared_zlib::served(decoded.len());
+        timing.destination_us += destination_started
+            .map_or(0, |t| t.elapsed().as_micros() as u64)
+            .saturating_sub(timing.read_us);
+        return result.map_err(|hr| fail(hr, "copying"));
+    }
+    if options & (ZLIB | BCPACK | MEMORY_SOURCE) == ZLIB {
+        let prepared_started = measured.then(std::time::Instant::now);
+        let prepared = prepared_output(request, size);
+        timing.prepared_us += prepared_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+        if let Some(decoded) = prepared {
+            timing.prepared_hit = true;
+            let destination_started = measured.then(std::time::Instant::now);
+            let result = into_destination(request, size, |out| {
+                out[..decoded.len()].copy_from_slice(&decoded);
+                Ok(decoded.len())
+            });
+            timing.destination_us += destination_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+            if result.is_ok() {
+                prepared_zlib::served(decoded.len());
+            }
+            return result;
         }
-        return result;
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let read_started = measured.then(std::time::Instant::now);
+    let source = read_source(request);
+    timing.read_us += read_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+    let source = source.map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let decode_started = measured.then(std::time::Instant::now);
+        let inflated = inflate(&source, &mut packed);
+        timing.decode_us += decode_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let n = inflated.map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    let destination_started = measured.then(std::time::Instant::now);
+    let decoded_before = timing.decode_us;
+    let result = into_destination(request, size, |out| {
+        let decode_started = measured.then(std::time::Instant::now);
+        let result = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        };
+        timing.decode_us += decode_started.map_or(0, |t| t.elapsed().as_micros() as u64);
+        result
+    });
+    timing.destination_us += destination_started
+        .map_or(0, |t| t.elapsed().as_micros() as u64)
+        .saturating_sub(timing.decode_us - decoded_before);
+    result?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -2340,7 +2483,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, lane: 0, enqueued_frame: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
