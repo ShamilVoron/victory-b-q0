@@ -1,8 +1,11 @@
 # B DirectStorage wait diagnostics
 
-This source snapshot is a diagnostic build of the B runtime. It is based on
-the `house-agent-ssd-adaptive-source` snapshot used for the stable B tests;
-the original stable executable is kept separately. No game files, saves,
+This source snapshot is a diagnostic build of the B-Q0 line. It is based on
+the local `house-agent-ssd-adaptive-source` snapshot, not the exact source of
+the current stable B-SOG executable. The SOG-only `VICTORY_SUBMIT_SPLIT`,
+`VICTORY_OFF_LINE`, `VICTORY_GUARD_BATCH` and `VICTORY_ASK_FIRST` switches
+are absent here, even if a local launcher lists them. The original stable
+executable is kept separately. No game files, saves,
 shader caches or prepared asset packs belong in this repository.
 
 Build on Windows with the pinned Rust toolchain and MSVC build tools:
@@ -34,10 +37,11 @@ set to the runtime. When starting `victory.exe` directly, set the equivalent
 full `VICTORY_*` environment variables instead.
 
 The ordinary launch method, save, cache, prepared pack and shader warm should
-be the same for the stable B control and this diagnostic build. Keep their
+be the same for the stable B-SOG control and this diagnostic build. Keep their
 logs and writable directories separate. `VICTORY_DSTORAGE_WAIT_LOG=1` enables
 the extra clocks. The counters are observational; they do not cache, prefetch,
-reorder or delay a request intentionally.
+reorder or delay a request intentionally. Because the runtime code differs,
+frame-rate differences must not be attributed solely to the counters.
 
 ## Trace records
 
